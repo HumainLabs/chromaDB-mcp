@@ -2,8 +2,10 @@ import asyncio
 import os
 import time
 import logging
+import hashlib
 from typing import Any, Optional
 import chromadb
+import fitz
 from chromadb.utils import embedding_functions
 from chromadb.config import Settings
 from chromadb.api.types import Document, Documents
@@ -464,6 +466,20 @@ async def handle_list_tools() -> list[types.Tool]:
                 },
                 "required": ["queries"]
             }
+        ),
+        types.Tool(
+            name="ingest_pdf",
+            description="Extract text from a PDF file, chunk it, and insert all chunks into the database",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "Path to the PDF file"},
+                    "chunk_size": {"type": "integer", "minimum": 100, "default": 1000, "description": "Target size of each chunk in characters"},
+                    "chunk_overlap": {"type": "integer", "minimum": 0, "default": 200, "description": "Number of overlapping characters between chunks"},
+                    "metadata": {"type": "object", "additionalProperties": True, "description": "Additional metadata to attach to all chunks"}
+                },
+                "required": ["file_path"]
+            }
         )
     ]
 
@@ -510,7 +526,9 @@ async def handle_call_tool(
             return await handle_list_document_versions(arguments)
         elif name == "get_document_version":
             return await handle_get_document_version(arguments)
-        
+        elif name == "ingest_pdf":
+            return await handle_ingest_pdf(arguments)
+
         raise ValueError(f"Unknown tool: {name}")
 
     except DocumentOperationError as e:
@@ -1448,6 +1466,120 @@ async def handle_multi_query_search(arguments: dict) -> list[types.TextContent]:
                 text="\n".join(formatted_results)
             )
         ]
+    except Exception as e:
+        raise DocumentOperationError(str(e))
+
+def extract_text_from_pdf(file_path: str) -> list[dict]:
+    doc = fitz.open(file_path)
+    pages = []
+    for page_num in range(len(doc)):
+        page = doc[page_num]
+        text = page.get_text()  # type: ignore
+        if text and str(text).strip():
+            pages.append({"page": page_num + 1, "text": text})
+    doc.close()
+    return pages
+
+def chunk_text(text: str, chunk_size: int = 1000, chunk_overlap: int = 200) -> list[str]:
+    if len(text) <= chunk_size:
+        return [text] if text.strip() else []
+
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chunk_size
+        if end < len(text):
+            break_point = text.rfind(' ', start, end)
+            if break_point > start:
+                end = break_point
+
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+
+        start = end - chunk_overlap
+        if start < 0:
+            start = 0
+        if end >= len(text):
+            break
+
+    return chunks
+
+@retry_operation("ingest_pdf")
+async def handle_ingest_pdf(arguments: dict) -> list[types.TextContent]:
+    file_path = arguments.get("file_path")
+    chunk_size = arguments.get("chunk_size", 1000)
+    chunk_overlap = arguments.get("chunk_overlap", 200)
+    metadata = arguments.get("metadata", {})
+
+    if not file_path:
+        raise DocumentOperationError("Missing file_path")
+
+    if not os.path.exists(file_path):
+        raise DocumentOperationError(f"File not found: {file_path}")
+
+    if not file_path.lower().endswith('.pdf'):
+        raise DocumentOperationError("File must be a PDF")
+
+    try:
+        pages = extract_text_from_pdf(file_path)
+
+        if not pages:
+            raise DocumentOperationError("No text content found in PDF")
+
+        file_hash = hashlib.md5(file_path.encode()).hexdigest()[:8]
+        filename = os.path.basename(file_path)
+
+        all_chunks = []
+        chunk_index = 0
+
+        for page_data in pages:
+            page_num = page_data["page"]
+            page_text = page_data["text"]
+
+            page_chunks = chunk_text(page_text, chunk_size, chunk_overlap)
+
+            for chunk in page_chunks:
+                chunk_id = f"pdf_{file_hash}_chunk_{chunk_index}"
+                chunk_metadata = {
+                    "source": filename,
+                    "source_path": file_path,
+                    "page": str(page_num),
+                    "chunk_index": str(chunk_index),
+                    "type": "pdf_chunk"
+                }
+                if metadata:
+                    for k, v in metadata.items():
+                        chunk_metadata[k] = str(v) if isinstance(v, (int, float)) else v
+
+                all_chunks.append({
+                    "id": chunk_id,
+                    "content": chunk,
+                    "metadata": chunk_metadata
+                })
+                chunk_index += 1
+
+        if not all_chunks:
+            raise DocumentOperationError("No chunks generated from PDF")
+
+        ids = [c["id"] for c in all_chunks]
+        contents = [c["content"] for c in all_chunks]
+        metadatas = [c["metadata"] for c in all_chunks]
+
+        collection.add(
+            documents=contents,
+            ids=ids,
+            metadatas=metadatas
+        )
+
+        return [
+            types.TextContent(
+                type="text",
+                text=f"Successfully ingested '{filename}': {len(all_chunks)} chunks from {len(pages)} pages"
+            )
+        ]
+    except DocumentOperationError:
+        raise
     except Exception as e:
         raise DocumentOperationError(str(e))
 
